@@ -71,6 +71,10 @@ DEFAULT_MAX_ATTEMPTS = 3
 #: Số lượt để dành cho `submit` mà agent vẫn còn phải gọi.
 DEFAULT_RESERVE = 1
 
+#: Lỗi tất định (sai doc_id, biểu thức sai, tool lạ, hết ngân sách): thử lại
+#: chỉ tốn lượt. Lỗi ngẫu nhiên (timeout, bị cắt, nhiễu) thì đáng thử lại.
+DETERMINISTIC_ERRORS = ("doc not found", "invalid expression", "unknown tool", "Hết ngân sách")
+
 
 class Retry(Middleware):
     """Gọi lại một lượt công cụ trả về kết quả hỏng hoặc suy giảm."""
@@ -87,15 +91,29 @@ class Retry(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§7): khoảng 8-12 dòng.
-        #  1. Trong khi số lần đã thử < self.max_attempts VÀ kết quả còn
-        #     hỏng — tức `(not result.ok) or is_degraded(result.content)` —
-        #     thì gọi lại `call(name, args)` với ĐÚNG name/args cũ.
-        #  2. DỪNG THỬ LẠI khi ngân sách đã cạn: nếu
-        #     `ctx.max_tool_calls` khác None và
-        #     `ctx.tools.calls >= ctx.max_tool_calls - self.reserve`
-        #     thì đừng gọi thêm lượt nào nữa (xem phần cảnh báo ở trên).
-        #  3. Trả về kết quả cuối cùng (kể cả khi vẫn hỏng: agent phải
-        #     nhìn thấy sự thật, đừng bịa nội dung thay nó).
-        #  4. Ghi số lần đã thử vào ctx.state để gỡ lỗi.
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if name == "submit":  # nộp bài không bao giờ được gọi lại
+            return result
+        attempts = 1
+        while attempts < self.max_attempts and self._broken(result):
+            if self._budget_left(ctx) <= 0:
+                break  # chỉ chính retry chặn được retry — giữ lượt cho submit
+            result = call(name, args)  # đúng name/args cũ
+            attempts += 1
+        ctx.state["retry_extra_calls"] = ctx.state.get("retry_extra_calls", 0) + attempts - 1
+        return result  # kể cả khi vẫn hỏng: không bịa nội dung thay mô hình
+
+    @staticmethod
+    def _broken(result) -> bool:
+        if result is None or not hasattr(result, "ok"):
+            return False
+        error = result.error if isinstance(result.error, str) else ""
+        if error.startswith(DETERMINISTIC_ERRORS):
+            return False  # gọi lại y hệt chắc chắn hỏng y hệt: phí ngân sách
+        content = result.content if isinstance(result.content, str) else ""
+        return (not result.ok) or is_degraded(content)
+
+    def _budget_left(self, ctx) -> float:
+        limit = ctx.max_tool_calls
+        if limit is None:
+            return float("inf")
+        return limit - self.reserve - ctx.tools.calls

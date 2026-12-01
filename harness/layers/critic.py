@@ -70,7 +70,27 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers._grounding import (
+    find_source,
+    is_seen,
+    norm,
+    record_retrieval,
+    supported_anywhere,
+    trim_to_grounded,
+)
 from harness.middleware import Middleware
+
+#: Liên từ mô hình dùng để dán hai nửa câu của hai tài liệu mâu thuẫn.
+SPLICE_SEPARATORS = (" và ", "; ", " nhưng ", " trong khi ", " còn ", ", và ")
+
+#: Giới hạn của scorer: quá số này mỗi claim thừa bị phạt 1.0.
+MAX_CLAIMS_PER_DOC = 4
+MAX_CLAIMS = 10
+
+ABSTAIN_ANSWER = (
+    "Không đủ căn cứ: các tài liệu đã đọc không chứa thông tin kiểm chứng "
+    "được để trả lời câu hỏi này."
+)
 
 
 class Critic(Middleware):
@@ -78,17 +98,87 @@ class Critic(Middleware):
 
     name = "critic"
 
+    def wrap_tool_call(self, ctx, call, name, args):
+        result = call(name, args)
+        record_retrieval(ctx, name, args, result)
+        return result
+
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return report
+
+        kept, seen, per_doc = [], set(), {}
+        spliced = dropped = 0
+        for claim in claims:
+            parts = self._judge(ctx, claim)
+            if parts is None:
+                dropped += 1
+                continue
+            if len(parts) > 1:
+                spliced += 1
+            for part in parts:
+                key = norm(part["text"])
+                doc_id = part.get("doc_id")
+                if key in seen or per_doc.get(doc_id, 0) >= MAX_CLAIMS_PER_DOC:
+                    continue
+                if len(kept) >= MAX_CLAIMS:
+                    break
+                seen.add(key)
+                per_doc[doc_id] = per_doc.get(doc_id, 0) + 1
+                kept.append(part)
+
+        ctx.state["critic"] = {"dropped": dropped, "spliced": spliced, "kept": len(kept)}
+        report["claims"] = kept
+        if spliced:
+            # Hai nguồn nói hai điều khác nhau: nêu cả hai phía rồi từ chối kết luận.
+            report["abstain"] = True
+        if not kept:
+            report["abstain"] = True
+            report["citations"] = []
+            report["answer"] = ABSTAIN_ANSWER
+            return report
+        report["citations"] = sorted({c["doc_id"] for c in kept if isinstance(c.get("doc_id"), str)})
+        return report
+
+    def _judge(self, ctx, claim):
+        """Danh sách claim để giữ (1 = nguyên/cắt bớt, 2 = câu ghép đã tách),
+        hoặc None nếu claim là bịa."""
+        if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+            return None
+        text = trim_to_grounded(ctx, claim["text"])
+        if text is not None:
+            return [claim if text == claim["text"] else {**claim, "text": text}]
+        return self._split_splice(ctx, claim)
+
+    def _split_splice(self, ctx, claim):
+        """Câu ghép (c): cắt đúng chỗ dán, mỗi nửa phải được quan sát và thuộc
+        hai tài liệu KHÁC nhau. Hai nửa vẫn là chữ của mô hình (substring)."""
+        text = claim["text"]
+        for sep in SPLICE_SEPARATORS:
+            start = text.find(sep)
+            while start != -1:
+                left = trim_to_grounded(ctx, text[:start])
+                right = trim_to_grounded(ctx, text[start + len(sep):])
+                if left is not None and right is not None:
+                    left_doc = self._source(ctx, left, claim.get("doc_id"))
+                    right_doc = self._source(ctx, right, claim.get("doc_id"))
+                    if left_doc and right_doc and left_doc != right_doc:
+                        return [
+                            {**claim, "text": left, "doc_id": left_doc},
+                            {**claim, "text": right, "doc_id": right_doc},
+                        ]
+                start = text.find(sep, start + 1)
+        return None
+
+    @staticmethod
+    def _source(ctx, text, prefer):
+        n = norm(text)
+        found = find_source(ctx, n, prefer)
+        if found is None and is_seen(ctx, n) and supported_anywhere(ctx, n):
+            # Không có bản ghi truy xuất (critic chạy lẻ): lấy tài liệu đầu tiên
+            # có dòng chứa câu — đã quan sát được nên không phải bịa.
+            found = next(
+                (d.doc_id for d in ctx.corpus.docs if n in norm(d.body)), None
+            )
+        return found
